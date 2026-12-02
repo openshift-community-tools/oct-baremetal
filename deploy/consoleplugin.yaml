@@ -12,14 +12,6 @@ spec:
       port: 9443
       basePath: /
   proxy:
-    - alias: bmh-proxy
-      authorization: UserToken
-      endpoint:
-        type: Service
-        service:
-          name: oct-baremetal
-          namespace: oct-baremetal
-          port: 9443
     - alias: discovery-service
       authorization: UserToken
       endpoint:

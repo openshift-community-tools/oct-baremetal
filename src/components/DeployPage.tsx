@@ -87,7 +87,9 @@ const DISCOVERY_SERVICE_URL = '/api/proxy/plugin/oct-baremetal/discovery-service
 type ImageCacheStatus = {
   name: string;
   dataSourceName?: string;
-  phase: 'queued' | 'exporting' | 'downloading' | 'ready' | 'error';
+  namespace?: string;
+  // 'stale': cached from an image the DataSource no longer points to; prepare it again.
+  phase: 'queued' | 'exporting' | 'downloading' | 'ready' | 'error' | 'stale';
   downloadUrl?: string;
   checksumUrl?: string;
   externalUrl?: string;
@@ -116,7 +118,9 @@ const readyCacheNameSet = (images: ImageCacheStatus[] | undefined): Set<string> 
     if (img.name) {
       names.add(img.name);
     }
-    if (img.dataSourceName) {
+    // Tiles are DataSources in the default image namespace; other namespaces' entries
+    // only match by their own name.
+    if (img.dataSourceName && (!img.namespace || img.namespace === VIRTUALIZATION_OS_IMAGES_NS)) {
       names.add(img.dataSourceName);
     }
   }
@@ -445,6 +449,10 @@ const DeployPage: FC = () => {
         if (status.phase === 'ready') {
           stopPolling();
           applyReadyCacheUrls(status);
+        } else if (status.phase === 'stale') {
+          // The DataSource moved to another image meanwhile: offer Prepare again.
+          stopPolling();
+          setCacheStatus(null);
         } else if (status.phase === 'error') {
           stopPolling();
           dashboardLogger.error('DEPLOY', 'Image preparation failed', status.error || 'unknown');
@@ -475,7 +483,7 @@ const DeployPage: FC = () => {
       if (status.phase === 'ready') {
         applyReadyCacheUrls(status);
       } else {
-        pollCacheStatus(dsName);
+        pollCacheStatus(status.name || dsName);
       }
     } catch (err) {
       setCacheStatus({ name: dsName, phase: 'error', error: String(err) });
@@ -529,6 +537,9 @@ const DeployPage: FC = () => {
           if (status && status.phase === 'ready') {
             setCacheStatus(status);
             applyReadyCacheUrls(status);
+          } else if (status?.phase === 'stale') {
+            // Cached from an older image: leave it to Prepare, which fetches the current one.
+            dashboardLogger.info('DEPLOY', 'Cached image is out of date', `name: ${ds.metadata.name}`);
           } else if (status && status.phase !== 'error') {
             setCacheStatus(status);
             pollCacheStatus(ds.metadata.name);

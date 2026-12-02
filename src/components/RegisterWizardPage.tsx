@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useCallback, FC } from 'react';
 import {
   k8sCreate,
+  k8sDelete,
   K8sResourceCommon,
   ListPageHeader,
   DocumentTitle,
@@ -268,22 +269,25 @@ const RegisterWizardPage: FC = () => {
     setRegisterError(null);
     dashboardLogger.info('REGISTER', 'Registering new BMH', `name: ${hostName}, namespace: ${namespace}`);
 
+    // Secrets this attempt created. If a later step fails they are deleted again, so a
+    // retry doesn't fail with "already exists".
+    const createdSecrets: K8sResourceCommon[] = [];
     try {
       dashboardLogger.info('REGISTER', 'Creating credential secret', `name: ${credentialSecretName}, namespace: ${namespace}`);
-      await k8sCreate({
+      createdSecrets.push(await k8sCreate({
         model: SecretModel,
         ns: namespace,
         data: buildCredentialSecret() as K8sResourceCommon,
-      });
+      }));
       dashboardLogger.info('REGISTER', 'Credential secret created', credentialSecretName);
 
       if (networkMode === 'static') {
         dashboardLogger.info('REGISTER', 'Creating NMState secret', `name: ${nmstateSecretName}, namespace: ${namespace}`);
-        await k8sCreate({
+        createdSecrets.push(await k8sCreate({
           model: SecretModel,
           ns: namespace,
           data: buildNmstateSecret() as K8sResourceCommon,
-        });
+        }));
         dashboardLogger.info('REGISTER', 'NMState secret created', nmstateSecretName);
       }
 
@@ -303,6 +307,14 @@ const RegisterWizardPage: FC = () => {
       const errMsg = err instanceof Error ? err.message : String(err);
       const errJson = JSON.stringify(err, Object.getOwnPropertyNames(err));
       dashboardLogger.error('REGISTER', 'BMH registration failed', `${errMsg} | full: ${errJson}`);
+      for (const secret of createdSecrets) {
+        try {
+          await k8sDelete({ model: SecretModel, resource: secret });
+          dashboardLogger.info('REGISTER', 'Rolled back secret', secret.metadata?.name || '');
+        } catch (delErr) {
+          dashboardLogger.warn('REGISTER', 'Could not roll back secret', `${secret.metadata?.name}: ${String(delErr)}`);
+        }
+      }
       setRegisterError(errMsg);
     } finally {
       setRegistering(false);
@@ -364,12 +376,12 @@ const RegisterWizardPage: FC = () => {
                       id="bmc-address"
                       value={bmcAddress}
                       onChange={(_event, value) => setBmcAddress(value)}
-                      placeholder="172.20.254.184"
+                      placeholder="192.0.2.10"
                     />
                     <FormHelperText>
                       <HelperText>
                         <HelperTextItem>
-                          {t('IP address of the BMC (e.g. 172.20.254.184)')}
+                          {t('IP address of the BMC (e.g. 192.0.2.10)')}
                         </HelperTextItem>
                       </HelperText>
                     </FormHelperText>
