@@ -1,14 +1,59 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
+
+// The BMC address is caller-supplied, and so are its answers: limits per discovery.
+const (
+	maxRedfishBody = 2 << 20 // one response
+	maxMembers     = 64      // members read from one collection (NICs, storage, drives)
+	// discoverTimeout bounds one discovery; slow BMCs need minutes. The browser reaches
+	// this service through the console's route, which gives up after 5 minutes
+	// (haproxy.router.openshift.io/timeout), so the answer, also a partial one, must be
+	// written well before that. It also stays under the API server's WriteTimeout
+	// (apiWriteTimeout).
+	discoverTimeout = 4*time.Minute + 30*time.Second
+)
+
+// errBMCAuth: the address answered 401 to the Redfish credentials.
+var errBMCAuth = errors.New("authentication failed (401): check username and password")
+
+// connError is a failure to connect to or read from the address (refused, timeout,
+// TLS, blocked by the guard, redirect elsewhere). Callers never show its detail.
+type connError struct{ err error }
+
+func (e *connError) Error() string { return e.err.Error() }
+func (e *connError) Unwrap() error { return e.err }
+
+// bmcDataError is a failure after the address proved to be a Redfish service (it
+// returned a Systems collection): its detail is shown to help with BMC quirks.
+type bmcDataError struct{ err error }
+
+func (e *bmcDataError) Error() string { return e.err.Error() }
+func (e *bmcDataError) Unwrap() error { return e.err }
+
+// answered marks an error from a call made after the Systems collection was read,
+// unless it is a connection failure or an authentication error.
+func answered(err error) error {
+	var ce *connError
+	if err == nil || errors.As(err, &ce) || errors.Is(err, errBMCAuth) {
+		return err
+	}
+	return &bmcDataError{err: err}
+}
 
 type RedfishClient struct {
 	baseURL  string
@@ -17,8 +62,15 @@ type RedfishClient struct {
 	http     *http.Client
 }
 
-func NewRedfishClient(baseURL, username, password string) *RedfishClient {
+// NewRedfishClient: every connection goes through guard (nil: no checks), also after
+// DNS resolution and redirects; redirects may not leave the BMC's host (sameHost).
+// Close it after the discovery.
+func NewRedfishClient(baseURL, username, password string, guard *addrGuard) *RedfishClient {
 	baseURL = strings.TrimRight(baseURL, "/")
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	if guard != nil {
+		dialer.Control = guard.control
+	}
 	return &RedfishClient{
 		baseURL:  baseURL,
 		username: username,
@@ -26,61 +78,150 @@ func NewRedfishClient(baseURL, username, password string) *RedfishClient {
 		http: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				DialContext:         dialer.DialContext,
+				TLSClientConfig:     &tls.Config{InsecureSkipVerify: true}, // BMCs use self-signed certificates
+				TLSHandshakeTimeout: 10 * time.Second,
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 5 {
+					return errors.New("too many redirects")
+				}
+				if !sameHost(req.Context(), via[0].URL, req.URL) {
+					return fmt.Errorf("redirect to another host refused")
+				}
+				// Go drops the credentials on a redirect to another host name (for example
+				// from the BMC's address to its DNS name). It is the same BMC: send them.
+				req.SetBasicAuth(username, password)
+				return nil
 			},
 		},
 	}
 }
 
-func (c *RedfishClient) get(path string) ([]byte, error) {
+// Close closes the connections the discovery kept open for reuse.
+func (c *RedfishClient) Close() { c.http.CloseIdleConnections() }
+
+// sameHost reports whether a redirect stays on the BMC: HTTPS on the same port (443
+// when omitted) of the same host, by name or by address (a BMC at an IP address
+// redirecting to its DNS name). The guard still checks the address actually dialed.
+func sameHost(ctx context.Context, from, to *url.URL) bool {
+	if to.Scheme != "https" || effectivePort(from) != effectivePort(to) {
+		return false
+	}
+	if strings.EqualFold(from.Hostname(), to.Hostname()) {
+		return true
+	}
+	a, b := hostAddrs(ctx, from.Hostname()), hostAddrs(ctx, to.Hostname())
+	for _, x := range a {
+		for _, y := range b {
+			if x == y {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	if u.Scheme == "http" {
+		return "80"
+	}
+	return "443"
+}
+
+// hostAddrs: the address of a literal IP, else what the name resolves to.
+func hostAddrs(ctx context.Context, host string) []netip.Addr {
+	if a, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{a.Unmap()}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, _ := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	for i := range addrs {
+		addrs[i] = addrs[i].Unmap()
+	}
+	return addrs
+}
+
+// firstMembers: at most maxMembers of a collection's members.
+func firstMembers[T any](members []T) []T {
+	if len(members) > maxMembers {
+		return members[:maxMembers]
+	}
+	return members
+}
+
+func (c *RedfishClient) get(ctx context.Context, path string) ([]byte, error) {
+	// Paths come from the BMC's own answers (@odata.id). Only absolute paths on the
+	// same host: "//host/..." or a URL could point the next request elsewhere.
+	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
+		return nil, fmt.Errorf("unexpected Redfish path %q", path)
+	}
 	url := c.baseURL + path
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("creating request: %w", err)
+		return nil, &connError{fmt.Errorf("creating request: %w", err)}
 	}
 	req.SetBasicAuth(c.username, c.password)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("connecting to BMC at %s: %w", c.baseURL, err)
+		return nil, &connError{fmt.Errorf("connecting to BMC at %s: %w", c.baseURL, err)}
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading response: %w", err)
-	}
-
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("authentication failed (401): check username and password")
+		return nil, errBMCAuth
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, path)
 	}
-
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRedfishBody+1))
+	if err != nil {
+		return nil, &connError{fmt.Errorf("reading response: %w", err)}
+	}
+	if len(body) > maxRedfishBody {
+		return nil, fmt.Errorf("response from %s is larger than %d MiB", path, maxRedfishBody>>20)
+	}
 	return body, nil
 }
 
 // Discover queries the BMC and returns aggregated system information
 // along with the resolved system path (e.g. /redfish/v1/Systems/System.Embedded.1).
-func (c *RedfishClient) Discover() (*DiscoverResponse, string, error) {
-	systemPath, err := c.resolveSystemPath()
+// ctx bounds the whole discovery.
+func (c *RedfishClient) Discover(ctx context.Context) (*DiscoverResponse, string, error) {
+	// Errors before a valid Systems collection say only "unreachable" or "wrong
+	// credentials" to the caller (see discoverErrorMessage).
+	systemPath, err := c.resolveSystemPath(ctx)
 	if err != nil {
 		return nil, "", err
 	}
 
-	sysInfo, bootMode, err := c.fetchSystemInfo(systemPath)
+	sysInfo, bootMode, err := c.fetchSystemInfo(ctx, systemPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", answered(err)
 	}
 
-	nics, err := c.fetchNICs(systemPath)
+	nics, err := c.fetchNICs(ctx, systemPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("fetching NICs: %w", err)
+		return nil, "", answered(fmt.Errorf("fetching NICs: %w", err))
+	}
+	// NIC details that fail are skipped; after the deadline they all fail, and a
+	// partial NIC list (the boot MAC is picked from it) is not an answer.
+	if ctx.Err() != nil {
+		return nil, "", answered(fmt.Errorf("discovery ran out of time (%w)", ctx.Err()))
 	}
 
-	storage := c.fetchStorage(systemPath)
+	// Storage is informational: when the time runs out while it is read, the answer
+	// has the disks found so far.
+	storage := c.fetchStorage(ctx, systemPath)
+	if ctx.Err() != nil {
+		log.Printf("[DISCOVER] Time limit reached while reading storage; returning the %d disk(s) found so far", len(storage))
+	}
 	suggestedMAC := pickBootMAC(nics)
 	suggestedName := buildSuggestedName(sysInfo)
 
@@ -100,8 +241,8 @@ func (c *RedfishClient) Discover() (*DiscoverResponse, string, error) {
 }
 
 // resolveSystemPath queries /redfish/v1/Systems to find the first system member.
-func (c *RedfishClient) resolveSystemPath() (string, error) {
-	body, err := c.get("/redfish/v1/Systems")
+func (c *RedfishClient) resolveSystemPath(ctx context.Context) (string, error) {
+	body, err := c.get(ctx, "/redfish/v1/Systems")
 	if err != nil {
 		return "", fmt.Errorf("querying systems collection: %w", err)
 	}
@@ -121,8 +262,8 @@ func (c *RedfishClient) resolveSystemPath() (string, error) {
 	return collection.Members[0].ODataID, nil
 }
 
-func (c *RedfishClient) fetchSystemInfo(systemPath string) (*SystemInfo, string, error) {
-	body, err := c.get(systemPath)
+func (c *RedfishClient) fetchSystemInfo(ctx context.Context, systemPath string) (*SystemInfo, string, error) {
+	body, err := c.get(ctx, systemPath)
 	if err != nil {
 		return nil, "", fmt.Errorf("fetching system info: %w", err)
 	}
@@ -165,9 +306,9 @@ func (c *RedfishClient) fetchSystemInfo(systemPath string) (*SystemInfo, string,
 	}, bootMode, nil
 }
 
-func (c *RedfishClient) fetchNICs(systemPath string) ([]NIC, error) {
+func (c *RedfishClient) fetchNICs(ctx context.Context, systemPath string) ([]NIC, error) {
 	ethPath := systemPath + "/EthernetInterfaces"
-	body, err := c.get(ethPath)
+	body, err := c.get(ctx, ethPath)
 	if err != nil {
 		return nil, err
 	}
@@ -182,8 +323,8 @@ func (c *RedfishClient) fetchNICs(systemPath string) ([]NIC, error) {
 	}
 
 	var nics []NIC
-	for _, member := range collection.Members {
-		nic, err := c.fetchNICDetail(member.ODataID)
+	for _, member := range firstMembers(collection.Members) {
+		nic, err := c.fetchNICDetail(ctx, member.ODataID)
 		if err != nil {
 			continue
 		}
@@ -193,8 +334,8 @@ func (c *RedfishClient) fetchNICs(systemPath string) ([]NIC, error) {
 	return nics, nil
 }
 
-func (c *RedfishClient) fetchNICDetail(path string) (*NIC, error) {
-	body, err := c.get(path)
+func (c *RedfishClient) fetchNICDetail(ctx context.Context, path string) (*NIC, error) {
+	body, err := c.get(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -245,9 +386,9 @@ func (c *RedfishClient) fetchNICDetail(path string) (*NIC, error) {
 	}, nil
 }
 
-func (c *RedfishClient) fetchStorage(systemPath string) []StorageDevice {
+func (c *RedfishClient) fetchStorage(ctx context.Context, systemPath string) []StorageDevice {
 	storagePath := systemPath + "/Storage"
-	body, err := c.get(storagePath)
+	body, err := c.get(ctx, storagePath)
 	if err != nil {
 		return []StorageDevice{}
 	}
@@ -262,9 +403,12 @@ func (c *RedfishClient) fetchStorage(systemPath string) []StorageDevice {
 	}
 
 	var devices []StorageDevice
-	for _, member := range collection.Members {
-		devs := c.fetchStorageController(member.ODataID)
-		devices = append(devices, devs...)
+	for _, member := range firstMembers(collection.Members) {
+		devices = append(devices, c.fetchStorageController(ctx, member.ODataID)...)
+		if len(devices) >= maxMembers {
+			devices = devices[:maxMembers]
+			break
+		}
 	}
 
 	if devices == nil {
@@ -273,8 +417,8 @@ func (c *RedfishClient) fetchStorage(systemPath string) []StorageDevice {
 	return devices
 }
 
-func (c *RedfishClient) fetchStorageController(path string) []StorageDevice {
-	body, err := c.get(path)
+func (c *RedfishClient) fetchStorageController(ctx context.Context, path string) []StorageDevice {
+	body, err := c.get(ctx, path)
 	if err != nil {
 		return nil
 	}
@@ -289,8 +433,8 @@ func (c *RedfishClient) fetchStorageController(path string) []StorageDevice {
 	}
 
 	var devices []StorageDevice
-	for _, driveRef := range ctrl.Drives {
-		dev := c.fetchDrive(driveRef.ODataID)
+	for _, driveRef := range firstMembers(ctrl.Drives) {
+		dev := c.fetchDrive(ctx, driveRef.ODataID)
 		if dev != nil {
 			devices = append(devices, *dev)
 		}
@@ -299,8 +443,8 @@ func (c *RedfishClient) fetchStorageController(path string) []StorageDevice {
 	return devices
 }
 
-func (c *RedfishClient) fetchDrive(path string) *StorageDevice {
-	body, err := c.get(path)
+func (c *RedfishClient) fetchDrive(ctx context.Context, path string) *StorageDevice {
+	body, err := c.get(ctx, path)
 	if err != nil {
 		return nil
 	}

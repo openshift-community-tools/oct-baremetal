@@ -5,6 +5,9 @@ metadata:
   namespace: oct-baremetal
   labels:
     app: discovery-service
+  annotations:
+    # Settings an admin sets for this cluster; the storefront keeps their values on Update.
+    communitytools.io/preserve-env: "AUTH_MODE,IMAGE_NAMESPACES,IMAGE_CACHE_EXTERNAL_URL"
 spec:
   replicas: 1
   # RWO image-cache cannot attach to two nodes; RollingUpdate deadlocks.
@@ -20,7 +23,7 @@ spec:
     spec:
       containers:
         - name: discovery-service
-          image: quay.io/openshift-community-tools/oct-baremetal-discovery:1.2.1-ocp4.22
+          image: quay.io/openshift-community-tools/oct-baremetal-discovery:1.3.0-ocp4.22
           env:
             # backend-security-kit: existing extensions start in audit (requests allowed,
             # would-be denials logged); a cluster admin enables enforce in the cluster policy

@@ -1,110 +1,42 @@
 package main
 
 import (
-	"bytes"
-	"crypto/tls"
-	"encoding/json"
+	"context"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"os"
-	"time"
+
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/kubeclient"
 )
 
-// K8sClient is a lightweight Kubernetes API client using the in-cluster
-// service account token. It avoids pulling in client-go and its large
-// dependency tree.
+// K8sClient makes the image cache's Kubernetes API calls with the pod's
+// ServiceAccount. It is a thin layer over backend-security-kit's kubeclient, which
+// verifies the API server against the ServiceAccount CA and re-reads the rotating
+// token, and avoids pulling in client-go.
 type K8sClient struct {
-	baseURL   string
-	tokenPath string
-	client    *http.Client
+	kc *kubeclient.Client
 }
 
-func NewK8sClient() (*K8sClient, error) {
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	port := os.Getenv("KUBERNETES_SERVICE_PORT")
-	if host == "" || port == "" {
-		return nil, fmt.Errorf("KUBERNETES_SERVICE_HOST/PORT not set — not running in-cluster")
-	}
-
-	tokenPath := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	if _, err := os.Stat(tokenPath); err != nil {
-		return nil, fmt.Errorf("service account token not found: %w", err)
-	}
-
-	return &K8sClient{
-		baseURL:   fmt.Sprintf("https://%s:%s", host, port),
-		tokenPath: tokenPath,
-		client: &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true, // in-cluster API server
-					MinVersion:         tls.VersionTLS12,
-				},
-			},
-		},
-	}, nil
+func NewK8sClient(kc *kubeclient.Client) *K8sClient {
+	return &K8sClient{kc: kc}
 }
 
-func (c *K8sClient) token() (string, error) {
-	data, err := os.ReadFile(c.tokenPath)
-	if err != nil {
-		return "", err
+// Errors keep the kit's *kubeclient.StatusError, so callers can test the HTTP code
+// with kubeclient.IsStatus.
+func (c *K8sClient) do(method, path string, body interface{}) (map[string]interface{}, error) {
+	var out map[string]interface{}
+	if err := c.kc.DoAsServiceAccount(context.Background(), method, path, body, &out); err != nil {
+		return nil, fmt.Errorf("%s %s: %w", method, path, err)
 	}
-	return string(data), nil
-}
-
-func (c *K8sClient) request(method, path string, body interface{}) ([]byte, int, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			return nil, 0, fmt.Errorf("marshal body: %w", err)
-		}
-		bodyReader = bytes.NewReader(data)
-	}
-
-	req, err := http.NewRequest(method, c.baseURL+path, bodyReader)
-	if err != nil {
-		return nil, 0, err
-	}
-
-	tok, err := c.token()
-	if err != nil {
-		return nil, 0, fmt.Errorf("read SA token: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-
-	respData, err := io.ReadAll(resp.Body)
-	return respData, resp.StatusCode, err
+	return out, nil
 }
 
 func (c *K8sClient) Get(path string) (map[string]interface{}, error) {
-	data, code, err := c.request(http.MethodGet, path, nil)
+	out, err := c.do(http.MethodGet, path, nil)
 	if err != nil {
-		log.Printf("[IMAGE-CACHE] K8s GET failed — path: %s, detail: %v", path, err)
-		return nil, err
+		log.Printf("[IMAGE-CACHE] K8s GET failed — %v", err)
 	}
-	if code < 200 || code >= 300 {
-		log.Printf("[IMAGE-CACHE] K8s GET error response — path: %s, status: %d", path, code)
-		return nil, fmt.Errorf("GET %s → %d: %s", path, code, truncate(string(data), 200))
-	}
-	var result map[string]interface{}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal: %w", err)
-	}
-	return result, nil
+	return out, err
 }
 
 func (c *K8sClient) Create(path string, obj map[string]interface{}) (map[string]interface{}, error) {
@@ -113,39 +45,58 @@ func (c *K8sClient) Create(path string, obj map[string]interface{}) (map[string]
 		name, _ := meta["name"].(string)
 		log.Printf("[IMAGE-CACHE] K8s CREATE — kind: %s, name: %s, path: %s", kind, name, path)
 	}
-	data, code, err := c.request(http.MethodPost, path, obj)
+	out, err := c.do(http.MethodPost, path, obj)
 	if err != nil {
-		log.Printf("[IMAGE-CACHE] K8s CREATE failed — path: %s, detail: %v", path, err)
-		return nil, err
+		log.Printf("[IMAGE-CACHE] K8s CREATE failed — %v", err)
 	}
-	if code < 200 || code >= 300 {
-		log.Printf("[IMAGE-CACHE] K8s CREATE error response — path: %s, status: %d", path, code)
-		return nil, fmt.Errorf("POST %s → %d: %s", path, code, truncate(string(data), 200))
-	}
-	var result map[string]interface{}
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("unmarshal: %w", err)
-	}
-	return result, nil
+	return out, err
 }
 
-func (c *K8sClient) Delete(path string) error {
-	log.Printf("[IMAGE-CACHE] K8s DELETE — path: %s", path)
-	_, code, err := c.request(http.MethodDelete, path, nil)
-	if err != nil {
-		log.Printf("[IMAGE-CACHE] K8s DELETE failed — path: %s, detail: %v", path, err)
-		return err
-	}
-	if code >= 300 && code != 404 {
-		log.Printf("[IMAGE-CACHE] K8s DELETE error response — path: %s, status: %d", path, code)
-		return fmt.Errorf("DELETE %s → %d", path, code)
+// CreateAsUser creates obj with the caller's own token, so the API server decides
+// with the caller's permissions (never falls back to the ServiceAccount).
+func (c *K8sClient) CreateAsUser(ctx context.Context, token, path string, obj map[string]interface{}) error {
+	if err := c.kc.DoAsUser(ctx, http.MethodPost, path, token, obj, nil); err != nil {
+		return fmt.Errorf("POST %s as the caller: %w", path, err)
 	}
 	return nil
 }
 
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
+// GetAsUser reads an object with the caller's own token.
+func (c *K8sClient) GetAsUser(ctx context.Context, token, path string) (map[string]interface{}, error) {
+	var out map[string]interface{}
+	if err := c.kc.DoAsUser(ctx, http.MethodGet, path, token, nil, &out); err != nil {
+		return nil, fmt.Errorf("GET %s as the caller: %w", path, err)
 	}
-	return s[:maxLen] + "…"
+	return out, nil
+}
+
+// Allowed asks the API server whether this backend's ServiceAccount may do ra (a
+// SelfSubjectAccessReview, which every authenticated account may create: Kubernetes
+// binds ClusterRole system:basic-user to system:authenticated).
+func (c *K8sClient) Allowed(ra kubeclient.ResourceAttributes) (bool, error) {
+	review := map[string]interface{}{
+		"apiVersion": "authorization.k8s.io/v1",
+		"kind":       "SelfSubjectAccessReview",
+		"spec":       map[string]interface{}{"resourceAttributes": ra},
+	}
+	var out struct {
+		Status struct {
+			Allowed bool `json:"allowed"`
+		} `json:"status"`
+	}
+	path := "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+	if err := c.kc.DoAsServiceAccount(context.Background(), http.MethodPost, path, review, &out); err != nil {
+		return false, fmt.Errorf("POST %s: %w", path, err)
+	}
+	return out.Status.Allowed, nil
+}
+
+// Delete treats "not found" as success.
+func (c *K8sClient) Delete(path string) error {
+	log.Printf("[IMAGE-CACHE] K8s DELETE — path: %s", path)
+	if _, err := c.do(http.MethodDelete, path, nil); err != nil && !kubeclient.IsStatus(err, http.StatusNotFound) {
+		log.Printf("[IMAGE-CACHE] K8s DELETE failed — %v", err)
+		return err
+	}
+	return nil
 }

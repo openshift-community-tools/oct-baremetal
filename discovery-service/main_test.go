@@ -76,7 +76,7 @@ func TestImagePortServesOnlyImagesAndHealth(t *testing.T) {
 
 func TestPermissionTable(t *testing.T) {
 	cache := &ImageCacheManager{cacheDir: t.TempDir(), images: map[string]*CachedImage{}, allowedNamespaces: []string{defaultOSImagesNS}}
-	authz, err := auth.New(auth.Options{Extension: extension, Mode: auth.Enforce, Client: fakeAPI(t)}, apiRoutes(cache))
+	authz, err := auth.New(auth.Options{Extension: extension, Mode: auth.Enforce, Client: fakeAPI(t)}, apiRoutes(testDiscoverer(), cache))
 	if err != nil {
 		t.Fatalf("permission table: %v", err)
 	}

@@ -13,7 +13,7 @@ import { InfoCircleIcon } from '@patternfly/react-icons';
 import { DataSourceKind } from '../utils/k8s-resources';
 import { detectOsFamily, OsIcon } from './os-icons';
 
-export type ImageSourceKind = 'http' | 'registry' | 'pvc';
+export type ImageSourceKind = 'http' | 'registry' | 'pvc' | 'snapshot';
 
 export type OsImageTileProps = {
   ds: DataSourceKind;
@@ -39,16 +39,21 @@ const sourceBadge = (
       return { label: 'Registry', color: 'orange' };
     case 'http':
       return { label: 'HTTP', color: 'green' };
+    case 'snapshot':
+      return { label: 'Snapshot', color: 'grey' };
     default:
       return { label: 'PVC', color: 'grey' };
   }
 };
 
-const sourceKindFromResolved = (
+const sourceKind = (
+  ds: DataSourceKind,
   resolved?: { url: string; type: string },
 ): ImageSourceKind => {
   if (!resolved) {
-    return 'pvc';
+    // What the DataSource points to now (status), else what it asks for (spec).
+    const source = ds.status?.source || ds.spec?.source;
+    return source?.snapshot ? 'snapshot' : 'pvc';
   }
   return resolved.type === 'registry' ? 'registry' : 'http';
 };
@@ -72,8 +77,7 @@ const OsImageTile: FC<OsImageTileProps> = ({
   const cachedId = `${tileId}-cached`;
   const displayName = getImageDisplayName(ds);
   const osFamily = detectOsFamily(ds);
-  const sourceKind = sourceKindFromResolved(resolved);
-  const badge = sourceBadge(sourceKind);
+  const badge = sourceBadge(sourceKind(ds, resolved));
 
   return (
     <Card

@@ -6,9 +6,8 @@ metadata:
   labels:
     app: discovery-service
 ---
-# ClusterRole: the image-cache pipeline needs cross-namespace access to
-# DataSources, PVCs, VolumeSnapshots, VMExports, and Secrets in the
-# openshift-virtualization-os-images namespace.
+# Cluster-wide: only reads of cluster-scoped objects. (Same name as before, so an
+# update narrows the existing ClusterRole in place.)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -17,24 +16,7 @@ metadata:
     app: discovery-service
     app.kubernetes.io/part-of: oct-baremetal
 rules:
-  # Read DataSources to resolve backing PVCs/snapshots
-  - apiGroups:
-      - cdi.kubevirt.io
-    resources:
-      - datasources
-    verbs:
-      - get
-      - list
-  # Read VolumeSnapshots (to determine restore size for temp PVCs)
-  - apiGroups:
-      - snapshot.storage.k8s.io
-    resources:
-      - volumesnapshots
-      - volumesnapshotclasses
-    verbs:
-      - get
-      - list
-  # List StorageClasses (image-cache / snapshot restore uses the Add class)
+  # Pick a StorageClass for the temporary PVC restored from a golden-image snapshot
   - apiGroups:
       - storage.k8s.io
     resources:
@@ -42,41 +24,26 @@ rules:
     verbs:
       - get
       - list
-  # Create/delete VirtualMachineExports (temporary, for data extraction)
+  # A golden image's snapshot: its CSI driver (class) and the volume mode it was
+  # taken in (content), for the temporary PVC restored from it
   - apiGroups:
-      - export.kubevirt.io
+      - snapshot.storage.k8s.io
     resources:
-      - virtualmachineexports
+      - volumesnapshotclasses
+      - volumesnapshotcontents
     verbs:
       - get
-      - list
-      - create
-      - delete
-  # Read export token secrets
+  # Discovery refuses BMC addresses in the cluster's pod and service networks and
+  # the API server's addresses
   - apiGroups:
-      - ""
+      - config.openshift.io
     resources:
-      - secrets
+      - networks
+      - infrastructures
+    resourceNames:
+      - cluster
     verbs:
       - get
-  # Create/delete temporary PVCs (for snapshot-backed DataSources)
-  - apiGroups:
-      - ""
-    resources:
-      - persistentvolumeclaims
-    verbs:
-      - get
-      - list
-      - create
-      - delete
-  # Read Routes to determine the external URL for the image cache
-  - apiGroups:
-      - route.openshift.io
-    resources:
-      - routes
-    verbs:
-      - get
-      - list
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -89,6 +56,119 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: discovery-service-image-cache
+subjects:
+  - kind: ServiceAccount
+    name: discovery-service
+    namespace: oct-baremetal
+---
+# Exporting golden images into the cache, granted only in the image namespaces
+# (IMAGE_NAMESPACES, default openshift-virtualization-os-images) by a RoleBinding
+# there. This ClusterRole is not bound cluster-wide. The RoleBinding is not in this
+# bundle: the image namespace exists only with OpenShift Virtualization, and a
+# RoleBinding in a missing namespace would make the whole install fail. The first
+# image prepare in a namespace creates it with the preparing user's own permissions
+# (only someone who may grant these rules there, such as a cluster admin, can), or an
+# admin runs:
+#   oc create rolebinding discovery-service-image-export -n <image namespace> \
+#     --clusterrole=discovery-service-image-export \
+#     --serviceaccount=oct-baremetal:discovery-service
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: discovery-service-image-export
+  labels:
+    app: discovery-service
+    app.kubernetes.io/part-of: oct-baremetal
+rules:
+  # Resolve a DataSource to the PVC or VolumeSnapshot it points to
+  - apiGroups:
+      - cdi.kubevirt.io
+    resources:
+      - datasources
+    verbs:
+      - get
+  - apiGroups:
+      - snapshot.storage.k8s.io
+    resources:
+      - volumesnapshots
+    verbs:
+      - get
+  # Temporary PVCs restored from snapshots (list: remove leftovers at startup)
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    verbs:
+      - get
+      - list
+      - create
+      - delete
+  # Temporary VirtualMachineExports that serve the image to the cache (list: remove
+  # leftovers at startup)
+  - apiGroups:
+      - export.kubevirt.io
+    resources:
+      - virtualmachineexports
+    verbs:
+      - get
+      - list
+      - create
+      - delete
+  # The token of the VirtualMachineExport it created
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    verbs:
+      - get
+  # Why a temporary PVC can't be restored (its ProvisioningFailed events)
+  - apiGroups:
+      - ""
+    resources:
+      - events
+    verbs:
+      - list
+---
+# Its own namespace: the image-cache PVC (the StorageClass chosen at Add) and Route
+# (the public image URL).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: discovery-service
+  namespace: oct-baremetal
+  labels:
+    app: discovery-service
+    app.kubernetes.io/part-of: oct-baremetal
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - persistentvolumeclaims
+    resourceNames:
+      - image-cache
+    verbs:
+      - get
+  - apiGroups:
+      - route.openshift.io
+    resources:
+      - routes
+    resourceNames:
+      - image-cache
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: discovery-service
+  namespace: oct-baremetal
+  labels:
+    app: discovery-service
+    app.kubernetes.io/part-of: oct-baremetal
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: discovery-service
 subjects:
   - kind: ServiceAccount
     name: discovery-service

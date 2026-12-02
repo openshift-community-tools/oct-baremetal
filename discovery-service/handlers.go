@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
+	"time"
 )
 
 type DiscoverRequest struct {
@@ -66,7 +69,34 @@ func handleHealthz(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 }
 
-func handleDiscover(w http.ResponseWriter, r *http.Request) {
+// msgUnreachable is the one answer for every failure to reach a Redfish service: it
+// doesn't say whether the port was closed or filtered, or answered without Redfish.
+// The time the answer takes still tells a filtered port (the 10 s connect timeout)
+// from a refused connection (well under a second). That is accepted: reaching
+// addresses on private networks is what discovery is for.
+const msgUnreachable = "could not reach a Redfish service at that address"
+
+// discoverer serves POST /api/v1/discover.
+type discoverer struct {
+	// guard builds the address guard for one discovery (reads the live cluster config).
+	guard func(context.Context) *addrGuard
+	// timeout bounds one discovery (0: discoverTimeout).
+	timeout time.Duration
+}
+
+func discoverErrorMessage(err error) string {
+	var de *bmcDataError
+	switch {
+	case errors.Is(err, errBMCAuth):
+		return "the BMC rejected the username or password"
+	case errors.As(err, &de):
+		return "the BMC answered, but discovery failed: " + de.Error()
+	default:
+		return msgUnreachable
+	}
+}
+
+func (d *discoverer) handle(w http.ResponseWriter, r *http.Request) {
 	var req DiscoverRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		log.Printf("[DISCOVER] ERROR: invalid request body: %v", err)
@@ -87,14 +117,34 @@ func handleDiscover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The time limit covers reading the cluster config for the guard too.
+	timeout := d.timeout
+	if timeout <= 0 {
+		timeout = discoverTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	guard := d.guard(ctx)
+	// A literal IP in a refused range gets a clear answer. Host names are checked when
+	// the connection is made (after DNS) and then get the "unreachable" answer, so
+	// discovery doesn't reveal which names resolve inside the cluster.
+	if a := bmcHost(req.BMCAddress); a.IsValid() && !guard.allows(a) {
+		log.Printf("[DISCOVER] Refused %s: loopback, link-local or cluster-internal address", req.BMCAddress)
+		writeError(w, http.StatusBadRequest, "that address is loopback, link-local or inside the cluster (pod or service network, API server); it can't be a BMC")
+		return
+	}
+
 	baseURL := "https://" + req.BMCAddress
-	client := NewRedfishClient(baseURL, req.Username, req.Password)
+	client := NewRedfishClient(baseURL, req.Username, req.Password, guard)
+	defer client.Close()
 
 	log.Printf("[DISCOVER] Connecting to Redfish at %s", baseURL)
-	resp, systemPath, err := client.Discover()
+	resp, systemPath, err := client.Discover(ctx)
 	if err != nil {
+		// The detail stays in the pod log; the caller gets one of three answers.
 		log.Printf("[DISCOVER] ERROR: discovery failed for %s: %v", req.BMCAddress, err)
-		writeError(w, http.StatusBadGateway, "redfish discovery failed: "+err.Error())
+		writeError(w, http.StatusBadGateway, discoverErrorMessage(err))
 		return
 	}
 

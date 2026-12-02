@@ -270,6 +270,10 @@ export type DataSourceKind = {
         name: string;
         namespace: string;
       };
+      snapshot?: {
+        name: string;
+        namespace?: string;
+      };
     };
   };
   status?: {
@@ -282,6 +286,10 @@ export type DataSourceKind = {
       pvc?: {
         name: string;
         namespace: string;
+      };
+      snapshot?: {
+        name: string;
+        namespace?: string;
       };
     };
   };
