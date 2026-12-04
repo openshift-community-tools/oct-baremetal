@@ -63,7 +63,7 @@ image, restart the plugin pod (`oc rollout restart deploy/oct-baremetal -n oct-b
 and reload the console.
 
 **Discovery service (`oct-baremetal-discovery`)** (`discovery-service/`): build it with
-`podman build -t quay.io/<you>/oct-baremetal-discovery:dev -f discovery-service/Containerfile discovery-service/` and push it. It runs as the `discovery-service` proxy; its Deployment and the `image-cache` PVC come from the storefront bundle (`catalog/deploy/oct-baremetal.yaml` in oct-storefront), so install from the storefront first and then `oc set image deploy/discovery-service -n oct-baremetal '*=quay.io/<you>/oct-baremetal-discovery:dev'`.
+`podman build -t quay.io/<you>/oct-baremetal-discovery:dev -f discovery-service/Containerfile discovery-service/` and push it. It runs as the `discovery-service` proxy; its Deployment and the `image-cache` PVC come from the install bundle, so install from the storefront first and then `oc set image deploy/discovery-service -n oct-baremetal '*=quay.io/<you>/oct-baremetal-discovery:dev'`.
 
 Not able to test on a cluster? Say so in the pull request and describe what you
 checked instead (for example the page's YAML preview, or output of the functions
@@ -91,6 +91,7 @@ Leave these to the maintainers. Do not change them in a pull request:
 
 - the version in `package.json` (both places), README, AGENTS.md and the deploy YAML
 - container images (`<version>-ocp4.22` and `-ocp4.21`, including the companion image; published tags are never overwritten)
+- `deploy/bundle.yaml`, the release bundle (rendered at release time from `deploy/` and `discovery-service/deploy/`; change the manifests instead)
 - git tags and the storefront catalog rows
 
 ## License
