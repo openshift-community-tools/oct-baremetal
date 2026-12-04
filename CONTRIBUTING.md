@@ -79,7 +79,7 @@ you changed). A maintainer tests it before the release.
   and let the user choose.
 - Do not break inventory, the register wizard, deploy or the discovery-service proxy. Keep the plugin ID `oct-baremetal` and the `/baremetal/...` routes.
 - Never commit BMC passwords, kubeconfig tokens or other secrets, and never log them.
-- New catalog tools go in separate `oct-<name>` repos plus a PR to `oct-storefront` `catalog/community.yaml`. Do not add hubs to this plugin.
+- New catalog tools go in separate `oct-<name>` repos plus a pull request to `oct-storefront` adding `catalog/tools/oct-<name>.yaml` (see the [OCT extension guide](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md)). Do not add hubs to this plugin.
 - Start with [docs/architecture.md](docs/architecture.md) for the register and deploy flows.
 - **Wording:** this is a community project; do not describe it as official Red Hat software.
 - [AGENTS.md](AGENTS.md) describes the design in detail. It is also the guide

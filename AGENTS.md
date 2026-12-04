@@ -4,6 +4,15 @@ This is **OpenShift Community Tools (OCT)**, a **community project**, not an off
 
 This repository is the **Bare Metal Hosts** ConsolePlugin: inventory, register, and deploy. It is **not** the OCT storefront. Catalog hubs live in `oct-storefront`. Network Bond lives in `oct-network-bond`.
 
+## How this module fits OCT
+
+This repository is an OCT extension. Build and release it as the guide says: **[Building an OCT extension](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md)** (oct-storefront `docs/extension-standard.md`). When this file and the guide disagree, the guide wins; fix this file. The exception: released identifiers on the do-not-break list below (routes, proxy aliases, ports, Service and ServiceAccount names) stay as they are, even where they differ from the guide's conventions.
+
+- **Shape:** plugin plus a backend: the `discovery-service` (Go, `discovery-service/`) behind the console proxy, with its RBAC, the `image-cache` PVC and a Route that serves cached images to Ironic.
+- **Catalog entry:** oct-storefront `catalog/tools/oct-baremetal.yaml`. After editing it, run `python3 scripts/gen-catalog.py` there; `catalog/community.yaml` is generated from the tool files and never edited by hand.
+- **Current release model: bundled in the storefront.** Clusters install the manifests compiled into the storefront, `catalog/deploy/oct-baremetal.yaml` (registered in `BUNDLED_DEPLOY`; the same objects as `deploy/*.yaml` plus `discovery-service/deploy/*.yaml` here). Because the bundle has a backend Deployment besides the plugin (which the storefront counts as a companion), a storefront installs only the version that file matches. So until this module moves to its own bundle, every release needs a storefront release: the catalog pull request adds the two rows and regenerates that file from this repository, a maintainer releases the storefront with it, and clusters update the storefront before the tool (older storefronts say "update the storefront first").
+- **Moving to a module-owned bundle** ([guide, section 5](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#5-updating-an-existing-extension), "Moving an existing tool to module-owned bundles"): a release then renders a digest-pinned `deploy/bundle.yaml` with the storefront's `scripts/render-module-bundle.sh`, its rows pin it by `deployURL` and `deploySHA256`, and it needs no storefront release. The storefront's `catalog/deploy/oct-baremetal.yaml` then freezes at the last version that installs from it. The repository is already in `openshift-community-tools`, as module-owned bundles require.
+
 ## Identifiers
 
 | | Value |
@@ -98,7 +107,7 @@ The deploy bundle (`catalog/deploy/oct-baremetal.yaml` in the storefront) refere
 | --- | --- | --- |
 | `oct-baremetal-discovery` | **1.3.0** | `quay.io/openshift-community-tools/oct-baremetal-discovery` |
 
-The discovery-service version (`1.3.0`) is independent of the plugin version (`0.3.0`). Both are listed in the deploy bundle. Release 0.3.0 (discovery 1.3.0) ships the new discovery image, the bundle's new RBAC and the plugin version bump together (README, **Upgrading**). After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
+The discovery-service version (`1.3.0`) is independent of the plugin version (`0.3.0`). Both are listed in the deploy bundle. Release 0.3.0 (discovery 1.3.0) ships the new discovery image, the bundle's new RBAC and the plugin version bump together (README, **Upgrading**). After rebuilding either image, update its tag in `deploy/deployment.yaml` or `discovery-service/deploy/deployment.yaml`; the release then regenerates the storefront's `catalog/deploy/oct-baremetal.yaml` and needs a storefront release (see "How this module fits OCT"), and `scripts/validate-catalog.sh` there checks the tags.
 
 ## Do-not-break list
 
@@ -110,7 +119,7 @@ Do **not** change unless you are deliberately migrating a live cluster:
 
 ## Catalog tile
 
-Storefront `catalog/community.yaml`: `metadata.name: oct-baremetal`, `consolePlugin: oct-baremetal`, `spec.href: /baremetal/nodes` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**.
+Storefront `catalog/tools/oct-baremetal.yaml` (run `scripts/gen-catalog.py` after editing it): `metadata.name: oct-baremetal`, `consolePlugin: oct-baremetal`, `spec.href: /baremetal/nodes` (must match `console-extensions.json`), `spec.versions[]` with semver + `openshift` and a **public combined image tag that exists**.
 
 ## Add must go Ready
 
