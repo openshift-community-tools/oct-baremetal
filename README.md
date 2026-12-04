@@ -5,8 +5,8 @@
 Standalone OpenShift Console plugin for Metal3 BareMetalHost inventory, BMC Redfish register, and golden-image deploy.
 
 - **Plugin ID:** `oct-baremetal`
-- **Version:** `0.3.0`
-- **Image:** `quay.io/<org>/oct-baremetal:0.3.0-ocp4.22` and `:0.3.0-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors; aliases `:0.3.0` / `:4.22` may still exist)
+- **Version:** `0.3.1`
+- **Image:** `quay.io/<org>/oct-baremetal:0.3.1-ocp4.22` and `:0.3.1-ocp4.21` (`<semver>-ocp<major.minor>`; always publish both minors; aliases `:0.3.1` / `:4.22` may still exist)
 - **Git branch:** `main` / `ocp-4.22` (one `ocp-X.Y` branch per OpenShift minor)
 
 This folder may still be named `openshift-baremetal-dashboard`. The plugin ID is `oct-baremetal`. Existing clusters that installed `openshift-baremetal-dashboard` need a **reinstall**. This is **not** the Community Tools catalog; hubs live in [oct-storefront](https://github.com/openshift-community-tools/oct-storefront). Network Bond is [oct-network-bond](https://github.com/openshift-community-tools/oct-network-bond).
@@ -39,7 +39,7 @@ Open from **Community Tools → Compute** after the storefront and this plugin a
 
 ## Install (image cache)
 
-Storefront **Add** applies `catalog/deploy/oct-baremetal.yaml`, which **precreates** PVC `image-cache` (100Gi) before `discovery-service` so the pod can schedule. Omit `storageClassName` to use the cluster default StorageClass; the Add dialog can pick another class. Add also checks Metal3 `watchAllNamespaces` so BareMetal Operator reconciles hosts outside `openshift-machine-api`.
+Storefront **Add** applies the release's install bundle (`deploy/bundle.yaml` from 0.3.1 on), which **precreates** PVC `image-cache` (100Gi) before `discovery-service` so the pod can schedule. Omit `storageClassName` to use the cluster default StorageClass; the Add dialog can pick another class. Add also checks Metal3 `watchAllNamespaces` so BareMetal Operator reconciles hosts outside `openshift-machine-api`.
 
 ## Contributing
 
