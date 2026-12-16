@@ -4,6 +4,5 @@ dist
 .pnp.cjs
 .pnp.loader.mjs
 .git
-.cursor
 *.tgz
 discovery-service/discovery-service

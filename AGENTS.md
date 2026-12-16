@@ -96,7 +96,7 @@ Do not add those paths as left-nav hrefs here.
 - Frontend proxy: `/api/proxy/plugin/oct-baremetal/discovery-service`.
 - `image-cache` PVC (100Gi) mounted at `/data/image-cache`; Recreate strategy because RWO. Cached OS images are served as HTTP for Ironic provisioning. Missing PVC → discovery-service Pending → console proxy 502.
 - Do not log BMC passwords, kube tokens, or cloud-init secrets.
-- **No environment-specific hardcoding.** Never put a lab StorageClass, VLAN, CIDR, hostname, or similar into code or install YAML. Omit the field (cluster default), read it from the cluster, or use what the admin chose at Add. See `.cursor/rules/oct-no-env-hardcoding.mdc`.
+- **No environment-specific hardcoding.** Never put a lab StorageClass, VLAN, CIDR, hostname, or similar into code or install YAML. Omit the field (cluster default), read it from the cluster, or use what the admin chose at Add. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 ## Companion images
 
